@@ -1,10 +1,13 @@
 // ==UserScript==
 // @name         FC SBC Solver (Club-Only)
 // @namespace    fc-companion
-// @version      0.3.0
+// @version      0.5.0
+// @author       nazri.syahmi
 // @description  One-click, club-only SBC solver for the EA FC Web App. Uses EA's own SBC services (no raw HTTP).
 // @match        https://www.ea.com/ea-sports-fc/ultimate-team/web-app*
 // @match        https://www.ea.com/*/ea-sports-fc/ultimate-team/web-app*
+// @updateURL    https://raw.githubusercontent.com/nazrisyahmi97/fc-27-sbc-solver/main/fc-sbc-solver.user.js
+// @downloadURL  https://raw.githubusercontent.com/nazrisyahmi97/fc-27-sbc-solver/main/fc-sbc-solver.user.js
 // @grant        none
 // @run-at       document-end
 // ==/UserScript==
@@ -23,9 +26,11 @@
     'use strict';
 
     const W = (typeof unsafeWindow !== 'undefined' ? unsafeWindow : window);
-    const TAG = '[FC SBC Solver]';
+    const VERSION = '0.5.0';
+    const TAG = `[FC SBC Solver v${VERSION}]`;
     const LS_SETTINGS = 'fcSbcSolver.settings';
     const LS_LOCKED = 'fcSbcSolver.locked';
+    const LS_LOCKED_META = 'fcSbcSolver.lockedMeta';
     const LS_HISTORY = 'fcSbcSolver.history';
     const LS_SNOOZE_UNTIL = 'fcSbcSolver.snoozeUntil';
     const SOFTBAN_CODES = new Set([426, 429, 512]);
@@ -36,6 +41,9 @@
         storageFirst: true,
         untradeableOnly: false,
         allowSpecials: false,
+        protectIconsHeroes: true,
+        protectTotw: true,
+        excludeActiveSquad: true,
         useUnassigned: false,
         useTransfer: false,
         keepSquad: false,
@@ -66,6 +74,21 @@
         } catch (e) {
             return new Set();
         }
+    }
+
+    function getLockedMeta() {
+        try {
+            return JSON.parse(localStorage.getItem(LS_LOCKED_META) || '{}');
+        } catch (e) {
+            return {};
+        }
+    }
+
+    function saveLocked(set, meta) {
+        localStorage.setItem(LS_LOCKED, JSON.stringify([...set]));
+        if (meta) localStorage.setItem(LS_LOCKED_META, JSON.stringify(meta));
+        const btn = document.getElementById('fcs-lock-btn');
+        if (btn) btn.textContent = `Lock Players (${set.size})`;
     }
 
     function callSafe(obj, fn, ...args) {
@@ -207,9 +230,56 @@
     }
 
     // ---------------------------------------------------------------------
-    // Club + storage loading
+    // Club + storage loading & live submit sync
     // ---------------------------------------------------------------------
     const clubCache = { at: 0, players: [] };
+    const recentlySubmitted = new Map(); // id -> timestamp (prevents stale reuse right after Submit)
+
+    function markSubmittedIds(ids) {
+        const now = Date.now();
+        for (const id of ids) recentlySubmitted.set(String(id), now);
+        if (clubCache.players.length) {
+            const drop = new Set(ids.map(String));
+            clubCache.players = clubCache.players.filter(p => !drop.has(p.id));
+        }
+        clubCache.at = 0;
+    }
+
+    function isRecentlySubmitted(id) {
+        const ts = recentlySubmitted.get(String(id));
+        if (!ts) return false;
+        if (Date.now() - ts > 25000) {
+            recentlySubmitted.delete(String(id));
+            return false;
+        }
+        return true;
+    }
+
+    function installSubmitHook() {
+        const S = eaServices();
+        if (!S || !S.SBC || typeof S.SBC.submitChallenge !== 'function' || S.SBC.__fcsSubmitHooked) return;
+        S.SBC.__fcsSubmitHooked = true;
+        const origSubmit = S.SBC.submitChallenge;
+        S.SBC.submitChallenge = function (challenge, ...rest) {
+            const ids = [];
+            try {
+                const slots = callSafe(challenge?.squad, 'getSlots') || [];
+                for (const sl of slots) {
+                    const it = sl?.item || callSafe(sl, 'getItem');
+                    if (it && it.id != null) ids.push(String(it.id));
+                }
+            } catch (e) { /* ignore */ }
+            const obs = origSubmit.apply(this, [challenge, ...rest]);
+            if (obs && typeof obs.observe === 'function' && ids.length) {
+                const ctx = {};
+                obs.observe(ctx, function (o, res) {
+                    try { o.unobserve(ctx); } catch (e) { /* ignore */ }
+                    if (res && res.success) markSubmittedIds(ids);
+                });
+            }
+            return obs;
+        };
+    }
 
     function newPlayerCriteria(count, offset) {
         const DTO = W.UTSearchCriteriaDTO || window.UTSearchCriteriaDTO;
@@ -231,23 +301,33 @@
         const rare = Number(it.rareflag != null ? it.rareflag : (it.rarityId || 0));
         const special = callSafe(it, 'isSpecial');
         const loanFn = callSafe(it, 'isLimitedUse');
-        const evo = callSafe(it, 'isEnrolledInAcademy');
+        const evo = callSafe(it, 'isEnrolledInAcademy') === true ||
+            callSafe(it, 'isActiveInAcademy') === true ||
+            callSafe(it, 'isActiveInTimedEvolution') === true ||
+            callSafe(it, 'isAcademyGraduate') === true;
 
         const positions = [];
         if (it.preferredPosition != null) positions.push(it.preferredPosition);
         if (Array.isArray(it.possiblePositions)) positions.push(...it.possiblePositions);
 
+        const sd = it._staticData || {};
+        const name = sd.name || [sd.firstName, sd.lastName].filter(Boolean).join(' ') || it.name || `Player ${it.id}`;
+
         return {
             id: String(it.id),
+            name: String(name),
             item: it,
             rating,
             rare,
             isSpecial: special != null ? !!special : rare > 1,
+            isIcon: callSafe(it, 'isLegend') === true || Number(it.leagueId) === 2118,
+            isHero: callSafe(it, 'isLeagueHeroItem') === true,
+            isTotw: rare === 3,
             untradeable: it.untradeable === true || inStorage,
             inStorage,
             source: source || (inStorage ? 'storage' : 'club'),
             isLoan: loanFn === true || (Number(it.loans) > 0),
-            isEvo: evo === true,
+            isEvo: evo,
             isConcept: it.concept === true || it.dream === true,
             leagueId: it.leagueId,
             teamId: it.teamId,
@@ -271,9 +351,6 @@
     }
 
     async function loadPlayers(force) {
-        if (!force && clubCache.players.length && Date.now() - clubCache.at < 10 * 60 * 1000) {
-            return clubCache.players;
-        }
         const S = eaServices();
         const DTO = W.UTSearchCriteriaDTO || window.UTSearchCriteriaDTO;
         if (!S || !S.Club || typeof S.Club.search !== 'function' || !DTO) {
@@ -283,20 +360,25 @@
         const byId = new Map();
         const itemRepo = S.Item && S.Item.itemDao && S.Item.itemDao.itemRepo;
 
-        // Read already-cached club & storage items first if available
-        if (!force && itemRepo) {
-            for (const it of collectPileItems(itemRepo.storage)) {
+        // Read EA's live in-memory itemRepo first (updates automatically after SBC submits & pack opens)
+        const liveClub = itemRepo ? collectPileItems(itemRepo.club) : [];
+        const liveStorage = itemRepo ? collectPileItems(itemRepo.storage) : [];
+        if (!force && liveClub.length >= 20) {
+            for (const it of liveStorage) {
                 const p = normalizeItem(it, true, 'storage');
                 if (p) byId.set(p.id, p);
             }
-            for (const it of collectPileItems(itemRepo.club)) {
+            for (const it of liveClub) {
                 const p = normalizeItem(it, false, 'club');
                 if (p) byId.set(p.id, p);
             }
+        } else if (!force && clubCache.players.length && Date.now() - clubCache.at < 10 * 60 * 1000) {
+            return clubCache.players;
         }
 
-        // Club (paged) if cache was empty or forced
+        // Club (paged) only if forced or cache/itemRepo is empty
         if (force || byId.size < 20) {
+            byId.clear();
             const PAGE = 90;
             let offset = 0;
             for (let page = 0; page < 120; page++) {
@@ -365,6 +447,157 @@
     }
 
     // ---------------------------------------------------------------------
+    // 1st Team (Active Squad) protection
+    // ---------------------------------------------------------------------
+    const activeSquadCache = { at: 0, ids: new Set() };
+
+    async function getActiveSquadIds(force) {
+        if (!force && activeSquadCache.at && Date.now() - activeSquadCache.at < 10 * 60 * 1000) {
+            return activeSquadCache.ids;
+        }
+        const S = eaServices();
+        const ids = new Set();
+        try {
+            if (S?.Squad && typeof S.Squad.requestSquadByType === 'function') {
+                const res = await fromObservable(S.Squad.requestSquadByType('active'), 6000);
+                const squad = res?.data?.squad || res?.squad;
+                if (squad) {
+                    const slots = [];
+                    if (typeof squad.getSlot === 'function') {
+                        for (let i = 0; i < 30; i++) {
+                            const sl = callSafe(squad, 'getSlot', i);
+                            if (sl) slots.push(sl);
+                        }
+                    } else if (Array.isArray(squad.slots || squad._slots)) {
+                        slots.push(...(squad.slots || squad._slots));
+                    }
+                    for (const sl of slots) {
+                        const it = sl?.item || sl?._item || callSafe(sl, 'getItem');
+                        if (it && it.id != null) ids.add(String(it.id));
+                    }
+                }
+            }
+        } catch (e) { console.warn(TAG, 'active squad fetch failed', e); }
+        activeSquadCache.ids = ids;
+        activeSquadCache.at = Date.now();
+        return ids;
+    }
+
+    async function openLockManager() {
+        document.getElementById('fcs-lock-modal')?.remove();
+        setStatus('Loading club for lock list...');
+        let players = [];
+        try {
+            players = await loadPlayers(false);
+        } catch (e) {
+            setStatus(String(e?.message || e), true);
+        }
+        let activeIds = new Set();
+        try { activeIds = await getActiveSquadIds(false); } catch (e) { /* ignore */ }
+
+        const locked = getLocked();
+        const meta = getLockedMeta();
+
+        // Include previously locked cards even if not currently in loaded club
+        const byId = new Map(players.map(p => [p.id, p]));
+        for (const id of locked) {
+            if (!byId.has(id)) {
+                const m = meta[id] || {};
+                byId.set(id, { id, name: m.name || `ID ${id}`, rating: m.rating || 0, untradeable: false, inStorage: false });
+            }
+        }
+        const listAll = Array.from(byId.values()).sort((a, b) => b.rating - a.rating || a.name.localeCompare(b.name));
+
+        const overlay = document.createElement('div');
+        overlay.id = 'fcs-lock-modal';
+        overlay.style.cssText = 'position:fixed;inset:0;z-index:2147483647;background:rgba(2,6,23,.78);display:flex;align-items:center;justify-content:center;font-family:inherit;';
+        overlay.innerHTML = `
+            <div style="background:#0f172a;border:1px solid #38bdf8;border-radius:10px;padding:14px 16px;width:420px;max-width:92vw;max-height:80vh;display:flex;flex-direction:column;color:#f8fafc;box-shadow:0 16px 40px rgba(0,0,0,.6);">
+                <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
+                    <strong style="font-size:14px;color:#38bdf8;">Lock Players (Never Used in SBC)</strong>
+                    <button id="fcs-lk-close" style="background:none;border:none;color:#94a3b8;font-size:18px;cursor:pointer;">×</button>
+                </div>
+                <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px;">
+                    <input id="fcs-lk-search" type="text" placeholder="Search name or rating (e.g. 88)..." style="flex:1;padding:6px 8px;border-radius:5px;border:1px solid #334155;background:#1e293b;color:#f8fafc;font-size:12px;">
+                    <label style="font-size:11px;white-space:nowrap;"><input id="fcs-lk-only" type="checkbox"> Locked only</label>
+                </div>
+                <div id="fcs-lk-list" style="flex:1;overflow-y:auto;border:1px solid #1e293b;border-radius:6px;padding:4px;"></div>
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px;font-size:11px;color:#94a3b8;">
+                    <span id="fcs-lk-count">${locked.size} locked</span>
+                    <button id="fcs-lk-clear" style="padding:5px 10px;background:#334155;color:#e2e8f0;border:none;border-radius:4px;cursor:pointer;">Clear all</button>
+                </div>
+            </div>`;
+        document.body.appendChild(overlay);
+        setStatus('Ready.');
+
+        const listEl = overlay.querySelector('#fcs-lk-list');
+        const searchEl = overlay.querySelector('#fcs-lk-search');
+        const onlyEl = overlay.querySelector('#fcs-lk-only');
+        const countEl = overlay.querySelector('#fcs-lk-count');
+
+        const render = () => {
+            const q = searchEl.value.trim().toLowerCase();
+            const onlyLocked = onlyEl.checked;
+            const filtered = listAll.filter(p => {
+                if (onlyLocked && !locked.has(p.id)) return false;
+                if (!q) return true;
+                return p.name.toLowerCase().includes(q) || String(p.rating) === q;
+            }).slice(0, 150);
+
+            listEl.innerHTML = filtered.length ? '' : '<div style="padding:12px;color:#64748b;text-align:center;">No matching players.</div>';
+            for (const p of filtered) {
+                const isLocked = locked.has(p.id);
+                const row = document.createElement('div');
+                row.style.cssText = 'display:flex;align-items:center;justify-content:space-between;padding:5px 8px;border-bottom:1px solid #1e293b;font-size:12px;';
+                const tags = [
+                    p.inStorage ? 'Storage' : (p.untradeable ? 'Untradeable' : 'Tradeable'),
+                    activeIds.has(p.id) ? '1st Team' : '',
+                ].filter(Boolean).join(' · ');
+                const info = document.createElement('div');
+                const ovrEl = document.createElement('span');
+                ovrEl.style.cssText = 'display:inline-block;width:24px;font-weight:700;color:#fbbf24;';
+                ovrEl.textContent = p.rating || '?';
+                const nameEl = document.createElement('span');
+                nameEl.textContent = p.name;
+                const tagEl = document.createElement('span');
+                tagEl.style.cssText = 'color:#64748b;font-size:10px;margin-left:6px;';
+                tagEl.textContent = tags;
+                info.append(ovrEl, nameEl, tagEl);
+
+                const lockBtn = document.createElement('button');
+                lockBtn.style.cssText = `padding:3px 9px;border:none;border-radius:4px;cursor:pointer;font-size:11px;font-weight:600;background:${isLocked ? '#dc2626' : '#0284c7'};color:#fff;`;
+                lockBtn.textContent = isLocked ? 'Locked' : 'Lock';
+                row.append(info, lockBtn);
+                lockBtn.addEventListener('click', () => {
+                    if (locked.has(p.id)) {
+                        locked.delete(p.id);
+                        delete meta[p.id];
+                    } else {
+                        locked.add(p.id);
+                        meta[p.id] = { name: p.name, rating: p.rating };
+                    }
+                    saveLocked(locked, meta);
+                    countEl.textContent = `${locked.size} locked`;
+                    render();
+                });
+                listEl.appendChild(row);
+            }
+        };
+
+        searchEl.addEventListener('input', render);
+        onlyEl.addEventListener('change', render);
+        overlay.querySelector('#fcs-lk-clear').addEventListener('click', () => {
+            locked.clear();
+            saveLocked(locked, {});
+            countEl.textContent = '0 locked';
+            render();
+        });
+        overlay.querySelector('#fcs-lk-close').addEventListener('click', () => overlay.remove());
+        overlay.addEventListener('click', e => { if (e.target === overlay) overlay.remove(); });
+        render();
+    }
+
+    // ---------------------------------------------------------------------
     // Requirements (EA is the judge; DOM text only guides the search)
     // ---------------------------------------------------------------------
     function exactSquadRating(assign, totalSlots = 11) {
@@ -374,6 +607,21 @@
         const avg = sum / totalSlots;
         const excess = ratings.reduce((acc, r) => acc + Math.max(0, r - avg), 0);
         return (sum + excess) / totalSlots;
+    }
+
+    function challengeRequiresTotw(challenge) {
+        const text = document.body.innerText || '';
+        if (/\b(?:TOTW|Team of the Week)\b/i.test(text)) return true;
+        try {
+            for (const req of (challenge?.eligibilityRequirements || [])) {
+                const kv = req?.kvPairs?._collection || req?.kvPairs || {};
+                const attr = Number(Array.isArray(kv[41]) ? kv[41][0] : kv[41]);
+                const vals = (Array.isArray(kv[40]) ? kv[40] : kv[40] != null ? [kv[40]] : []).map(Number);
+                if (attr === 45 && vals.includes(3)) return true;
+                if ((req.eligibilityKey === 18 || req.type === 'PLAYER_RARITY') && Number(req.eligibilityValue) === 3) return true;
+            }
+        } catch (e) { /* ignore */ }
+        return false;
     }
 
     function readRequirementHints(challenge) {
@@ -443,11 +691,14 @@
     // Solver
     // ---------------------------------------------------------------------
     function playerCost(p, settings) {
-        let cost = p.rating * 10;
-        if (p.source === 'unassigned' || p.source === 'transfer') cost -= 2500; // duplicates go first
-        if (p.inStorage && settings.storageFirst) cost -= 2000;
-        if (p.untradeable) cost -= 300;
-        if (p.isSpecial) cost += 3000;
+        // Primary priority: strictly lowest rating first (non-linear so 84+ fodder is heavily protected)
+        const over = Math.max(0, p.rating - 74);
+        let cost = p.rating * 100 + over * over * 25;
+        // Tie-breakers within the same rating tier (never outweighing a higher rating gap)
+        if (p.source === 'unassigned' || p.source === 'transfer') cost -= 45;
+        if (p.inStorage && settings.storageFirst) cost -= 30;
+        if (p.untradeable) cost -= 15;
+        if (p.isSpecial) cost += 5000;
         return cost;
     }
 
@@ -510,17 +761,23 @@
         const hints = readRequirementHints(challenge);
         const locked = getLocked();
         const all = await loadPlayers(false);
+        const S = eaServices();
+        const activeIds = settings.excludeActiveSquad ? await getActiveSquadIds(false) : new Set();
+        const needsTotw = challengeRequiresTotw(challenge);
 
         // Remember the original squad so we can restore it if we fail
         const original = slots.map(s => (s.item || callSafe(s, 'getItem') || null));
 
         const pool = all.filter(p =>
-            !locked.has(p.id) && !keptIds.has(p.id) &&
+            !locked.has(p.id) && !keptIds.has(p.id) && !isRecentlySubmitted(p.id) &&
+            !(settings.excludeActiveSquad && (activeIds.has(p.id) || callSafe(S?.SBC, 'isItemInSquad', Number(p.id)) === true)) &&
             (p.source !== 'unassigned' || settings.useUnassigned) &&
             (p.source !== 'transfer' || settings.useTransfer) &&
             !p.isLoan && !p.isEvo && !p.isConcept &&
+            !(settings.protectIconsHeroes && (p.isIcon || p.isHero)) &&
+            !(settings.protectTotw && !needsTotw && p.isTotw) &&
             p.rating >= settings.minRating && p.rating <= settings.maxRating &&
-            (settings.allowSpecials || !p.isSpecial) &&
+            (settings.allowSpecials || !p.isSpecial || (needsTotw && p.isTotw)) &&
             (!settings.untradeableOnly || p.untradeable) &&
             passesQuality(p, hints.quality)
         ).sort((a, b) => playerCost(a, settings) - playerCost(b, settings));
@@ -545,7 +802,10 @@
             ? [...pool].sort((a, b) => Math.abs(a.rating - hints.targetRating) - Math.abs(b.rating - hints.targetRating) || playerCost(a, settings) - playerCost(b, settings))
             : pool;
         const assign = slots.map(slot => {
-            let pick = seedPool.find(p => !used.has(p.id) && fitsSlot(p, slot));
+            // Only prefer position-matching during seeding when chemistry actually matters
+            let pick = hints.targetChem > 0
+                ? seedPool.find(p => !used.has(p.id) && fitsSlot(p, slot))
+                : null;
             if (!pick) pick = seedPool.find(p => !used.has(p.id));
             if (pick) used.add(pick.id);
             return pick || null;
@@ -632,23 +892,30 @@
             return { ok: false, best: cur, evals };
         }
 
-        // 3) Cost-reduction pass: try cheaper players while staying valid
-        for (let i = 0; i < slots.length && Date.now() - started < MAX_MS + 4000; i++) {
-            const curP = assign[i];
-            const cheaper = pool.filter(p => !used.has(p.id) && playerCost(p, settings) < playerCost(curP, settings)).slice(0, 15);
-            for (const cand of cheaper) {
-                assign[i] = cand;
-                placeSilently(squad, slots[i], cand.item);
-                const e = evaluate(challenge, squad);
-                if (e.ok) {
-                    used.delete(curP.id);
-                    used.add(cand.id);
-                    cur = e;
-                    break;
+        // 3) Cost-reduction passes: try cheaper players (starting from highest-rated slots) while staying valid
+        for (let pass = 0; pass < 3 && Date.now() - started < MAX_MS + 4000; pass++) {
+            let reduced = false;
+            const byHighest = slots.map((_, i) => i).sort((a, b) => assign[b].rating - assign[a].rating);
+            for (const i of byHighest) {
+                if (Date.now() - started >= MAX_MS + 4000) break;
+                const curP = assign[i];
+                const cheaper = pool.filter(p => !used.has(p.id) && playerCost(p, settings) < playerCost(curP, settings)).slice(0, 25);
+                for (const cand of cheaper) {
+                    assign[i] = cand;
+                    placeSilently(squad, slots[i], cand.item);
+                    const e = evaluate(challenge, squad);
+                    if (e.ok) {
+                        used.delete(curP.id);
+                        used.add(cand.id);
+                        cur = e;
+                        reduced = true;
+                        break;
+                    }
+                    assign[i] = curP;
+                    placeSilently(squad, slots[i], curP.item);
                 }
-                assign[i] = curP;
-                placeSilently(squad, slots[i], curP.item);
             }
+            if (!reduced) break;
         }
         cur = evaluate(challenge, squad);
 
@@ -917,15 +1184,23 @@
 
     function buildPanel() {
         const s = getSettings();
+        const lockedCount = getLocked().size;
         const box = document.createElement('div');
         box.id = 'fcs-box';
         box.style.cssText = 'margin:8px 0;padding:8px 10px;background:rgba(15,23,42,.9);border:1px solid #38bdf8;border-radius:6px;color:#e6edf3;font-size:11px;font-family:inherit;';
         box.innerHTML = `
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;font-size:10px;color:#94a3b8;">
+                <span>developed by : <strong style="color:#e2e8f0;">nazri.syahmi</strong></span>
+                <span style="color:#38bdf8;font-weight:600;">v${VERSION}</span>
+            </div>
             <button id="fcs-solve" style="width:100%;padding:9px;background:#0284c7;color:#fff;border:none;border-radius:4px;font-weight:700;font-size:13px;cursor:pointer;">Auto Solve (Free)</button>
             <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:6px;">
                 <label><input type="checkbox" id="fcs-storage" ${s.storageFirst ? 'checked' : ''}> Storage first</label>
                 <label><input type="checkbox" id="fcs-untrade" ${s.untradeableOnly ? 'checked' : ''}> Untradeables only</label>
                 <label><input type="checkbox" id="fcs-special" ${s.allowSpecials ? 'checked' : ''}> Allow specials</label>
+                <label><input type="checkbox" id="fcs-protect-ih" ${s.protectIconsHeroes ? 'checked' : ''}> Protect Icons/Heroes</label>
+                <label><input type="checkbox" id="fcs-protect-totw" ${s.protectTotw ? 'checked' : ''}> Protect TOTW</label>
+                <label><input type="checkbox" id="fcs-active" ${s.excludeActiveSquad ? 'checked' : ''}> Exclude 1st team</label>
                 <label><input type="checkbox" id="fcs-unassigned" ${s.useUnassigned ? 'checked' : ''}> Unassigned dupes</label>
                 <label><input type="checkbox" id="fcs-transfer" ${s.useTransfer ? 'checked' : ''}> Transfer list dupes</label>
                 <label><input type="checkbox" id="fcs-keep" ${s.keepSquad ? 'checked' : ''}> Keep squad players, fill rest</label>
@@ -933,7 +1208,9 @@
             <div style="display:flex;gap:6px;align-items:center;margin-top:6px;">
                 Rating <input id="fcs-min" type="number" value="${s.minRating}" style="width:44px;"> to
                 <input id="fcs-max" type="number" value="${s.maxRating}" style="width:44px;">
-                <a href="#" id="fcs-diag" style="margin-left:auto;color:#38bdf8;">Diagnose</a>
+                <a href="#" id="fcs-lock-btn" style="margin-left:auto;color:#fbbf24;">Lock Players (${lockedCount})</a>
+                <a href="#" id="fcs-refresh" style="color:#38bdf8;" title="Reload club & storage">Refresh</a>
+                <a href="#" id="fcs-diag" style="color:#38bdf8;">Diagnose</a>
             </div>
             <div style="display:flex;justify-content:space-between;align-items:center;margin-top:6px;gap:8px;">
                 <div id="fcs-status" style="color:#94a3b8;line-height:1.3;">Ready.</div>
@@ -944,6 +1221,9 @@
             storageFirst: box.querySelector('#fcs-storage').checked,
             untradeableOnly: box.querySelector('#fcs-untrade').checked,
             allowSpecials: box.querySelector('#fcs-special').checked,
+            protectIconsHeroes: box.querySelector('#fcs-protect-ih').checked,
+            protectTotw: box.querySelector('#fcs-protect-totw').checked,
+            excludeActiveSquad: box.querySelector('#fcs-active').checked,
             useUnassigned: box.querySelector('#fcs-unassigned').checked,
             useTransfer: box.querySelector('#fcs-transfer').checked,
             keepSquad: box.querySelector('#fcs-keep').checked,
@@ -952,6 +1232,19 @@
         });
         box.querySelectorAll('input').forEach(i => i.addEventListener('change', persist));
         box.querySelector('#fcs-solve').addEventListener('click', e => { e.preventDefault(); e.stopPropagation(); autoSolve(); });
+        box.querySelector('#fcs-lock-btn').addEventListener('click', e => { e.preventDefault(); e.stopPropagation(); openLockManager(); });
+        box.querySelector('#fcs-refresh').addEventListener('click', async e => {
+            e.preventDefault(); e.stopPropagation();
+            try {
+                recentlySubmitted.clear();
+                setStatus('Refreshing club...');
+                const list = await loadPlayers(true);
+                await getActiveSquadIds(true);
+                setStatus(`Refreshed: ${list.length} players loaded.`);
+            } catch (err) {
+                setStatus(String(err?.message || err), true);
+            }
+        });
         box.querySelector('#fcs-diag').addEventListener('click', e => { e.preventDefault(); e.stopPropagation(); diagnose(); });
         return box;
     }
@@ -964,10 +1257,11 @@
         if (existing) existing.remove();
         anchor.parentElement.insertBefore(buildPanel(), anchor);
         updatePaceLabel();
+        installSubmitHook();
         console.log(TAG, 'panel injected');
     }
 
-    console.log(TAG, 'script loaded v0.3.1');
+    console.log(TAG, 'script loaded');
 
     let scheduled = false;
     new MutationObserver(() => {
