@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FC SBC Solver (Club-Only)
 // @namespace    fc-companion
-// @version      0.6.2
+// @version      0.6.3
 // @author       nazri.syahmi
 // @description  One-click, club-only SBC solver for the EA FC Web App. Uses EA's own SBC services (no raw HTTP).
 // @match        https://www.ea.com/ea-sports-fc/ultimate-team/web-app*
@@ -26,7 +26,7 @@
     'use strict';
 
     const W = (typeof unsafeWindow !== 'undefined' ? unsafeWindow : window);
-    const VERSION = '0.6.2';
+    const VERSION = '0.6.3';
     const TAG = `[FC SBC Solver v${VERSION}]`;
     const LS_SETTINGS = 'fcSbcSolver.settings';
     const LS_LOCKED = 'fcSbcSolver.locked';
@@ -1217,6 +1217,11 @@
                 }));
             }
             report.evaluate = ch.squad ? evaluate(ch, ch.squad) : null;
+        } else {
+            report.controllerProps = controllerTree().slice(-6).map(c => ({
+                name: (c.constructor && c.constructor.name) || '?',
+                props: describe(c),
+            }));
         }
         report.hints = readRequirementHints();
         try {
@@ -1253,7 +1258,13 @@
                 throw new Error(`EA services not ready (W.services:${!!W?.services} win:${!!window?.services} appMain:${!!getAppMain()}). Check @grant none in Tampermonkey or click Diagnose.`);
             }
             const found = findActiveChallenge();
-            if (!found) throw new Error('Open an SBC challenge first.');
+            if (!found) {
+                const txt = document.body.innerText || '';
+                if (/points\s+submitted|to\s+go\./i.test(txt)) {
+                    throw new Error('Points-based Exchange SBCs are not supported yet (click Diagnose and share fc-sbc-diagnose.json to add support).');
+                }
+                throw new Error('Open an SBC challenge first.');
+            }
             if (callSafe(found.challenge, 'hasExpired') === true) throw new Error('This SBC challenge has expired.');
             if (!(await checkPaceWarning())) {
                 setStatus('Paused to avoid softban.');
@@ -1316,10 +1327,10 @@
     // UI: injected into the SBC sidebar (never covers Submit)
     // ---------------------------------------------------------------------
     function findSidebarAnchor() {
-        // Prefer EA's own sidebar buttons, then FUTGenie/Paletools ones. Pick the innermost visible match.
-        const order = [/^Exchange Players/i, /^Auto Complete/i, /^Use Squad Builder/i];
+        // Prefer EA's own sidebar buttons, then FUTGenie/Paletools ones. Ignore buttons inside popup modals.
+        const order = [/^Exchange Players/i, /^Review Selection/i, /^Auto Complete/i, /^Use Squad Builder/i];
         const els = Array.from(document.querySelectorAll('button, .btn-standard, [role="button"]'))
-            .filter(b => b.offsetParent !== null);
+            .filter(b => b.offsetParent !== null && !b.closest('[role="dialog"], .ut-modal-dialog, #fcs-modal, #fcs-lock-modal'));
         for (const re of order) {
             const hit = els.find(b => re.test((b.textContent || '').trim()));
             if (hit) return hit;
