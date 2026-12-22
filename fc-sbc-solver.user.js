@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FC SBC Solver (Club-Only)
 // @namespace    fc-companion
-// @version      0.6.4
+// @version      0.6.5
 // @author       nazri.syahmi
 // @description  One-click, club-only SBC solver for the EA FC Web App. Uses EA's own SBC services (no raw HTTP).
 // @match        https://www.ea.com/ea-sports-fc/ultimate-team/web-app*
@@ -26,7 +26,7 @@
     'use strict';
 
     const W = (typeof unsafeWindow !== 'undefined' ? unsafeWindow : window);
-    const VERSION = '0.6.4';
+    const VERSION = '0.6.5';
     const TAG = `[FC SBC Solver v${VERSION}]`;
     const LS_SETTINGS = 'fcSbcSolver.settings';
     const LS_LOCKED = 'fcSbcSolver.locked';
@@ -1229,13 +1229,24 @@
                     const vm = c.viewModel || c._viewModel || null;
                     const vmProto = vm ? Object.getPrototypeOf(vm) : null;
                     const ch = vm && (vm.challenge || vm._challenge || vm.sbcChallenge || vm._sbcChallenge);
+                    const fnSrc = (obj, names) => {
+                        const res = {};
+                        if (!obj) return res;
+                        for (const n of names) {
+                            if (typeof obj[n] === 'function') res[n] = obj[n].toString().slice(0, 1200);
+                        }
+                        return res;
+                    };
                     return {
                         ctrlName: c.constructor?.name,
                         ctrlMethods: Object.getOwnPropertyNames(Object.getPrototypeOf(c)),
+                        ctrlSrc: fnSrc(c, ['_eAutoSelect', '_eReviewTap', '_refreshSelectionControls', '_updateProgressBar', 'reviewSelection']),
                         vmName: vm?.constructor?.name || null,
                         vmProps: vm ? describe(vm) : null,
                         vmMethods: vmProto ? Object.getOwnPropertyNames(vmProto) : null,
+                        vmSrc: fnSrc(vm, ['selectItem', 'deselectItem', 'isItemSelectable', 'getSelectionLimit', 'autoSelectCurrentPage', '_recalculateSelectedScore', '_fetchBatch', 'getCurrentPageEntries', 'getSelectedScore', 'loadInitialPage']),
                         vmChallenge: ch ? describe(ch) : null,
+                        vmChallengeReqs: ch && Array.isArray(ch.eligibilityRequirements) ? ch.eligibilityRequirements.map(r => describe(r)) : null,
                     };
                 });
                 report.oneClickSbcSrc = {
