@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FC SBC Solver (Club-Only)
 // @namespace    fc-companion
-// @version      0.5.0
+// @version      0.6.1
 // @author       nazri.syahmi
 // @description  One-click, club-only SBC solver for the EA FC Web App. Uses EA's own SBC services (no raw HTTP).
 // @match        https://www.ea.com/ea-sports-fc/ultimate-team/web-app*
@@ -26,7 +26,7 @@
     'use strict';
 
     const W = (typeof unsafeWindow !== 'undefined' ? unsafeWindow : window);
-    const VERSION = '0.5.0';
+    const VERSION = '0.6.1';
     const TAG = `[FC SBC Solver v${VERSION}]`;
     const LS_SETTINGS = 'fcSbcSolver.settings';
     const LS_LOCKED = 'fcSbcSolver.locked';
@@ -248,7 +248,8 @@
     function isRecentlySubmitted(id) {
         const ts = recentlySubmitted.get(String(id));
         if (!ts) return false;
-        if (Date.now() - ts > 25000) {
+        // Submitted card instance IDs are permanently consumed; retain for 2h (cleared on manual Refresh)
+        if (Date.now() - ts > 2 * 60 * 60 * 1000) {
             recentlySubmitted.delete(String(id));
             return false;
         }
@@ -291,6 +292,14 @@
         return c;
     }
 
+    function getPlayerAssetKey(it) {
+        const base = callSafe(it, 'getAssetId') ?? it.assetId ?? it._staticData?.id;
+        if (base != null && Number(base) > 0) return `a:${Number(base)}`;
+        const def = it.definitionId ?? it.resourceId;
+        if (def != null && Number(def) > 0) return `a:${Number(def) & 0x00FFFFFF}`;
+        return `i:${it.id}`;
+    }
+
     function normalizeItem(it, inStorage, source) {
         if (!it || it.id == null) return null;
         const isPlayer = callSafe(it, 'isPlayer');
@@ -315,6 +324,7 @@
 
         return {
             id: String(it.id),
+            assetKey: getPlayerAssetKey(it),
             name: String(name),
             item: it,
             rating,
@@ -626,7 +636,15 @@
 
     function readRequirementHints(challenge) {
         const text = document.body.innerText || '';
-        const hints = { targetRating: 0, targetChem: 0, quality: null };
+        const hints = {
+            targetRating: 0,
+            targetChem: 0,
+            quality: null,
+            minBronze: 0,
+            minSilver: 0,
+            minGold: 0,
+            minRare: 0,
+        };
 
         const r = text.match(/(?:Team|Squad)\s+Rating:\s*Min\.?\s*(\d+)/i);
         if (r) hints.targetRating = Number(r[1]);
@@ -636,6 +654,15 @@
 
         const q = text.match(/Player Quality:\s*(Min\.?|Max\.?|Exactly)\s*(Bronze|Silver|Gold)/i);
         if (q) hints.quality = { mode: q[1].toLowerCase().replace('.', ''), tier: q[2].toLowerCase() };
+
+        const mb = text.match(/Bronze:\s*Min\.?\s*(\d+)/i);
+        if (mb) hints.minBronze = Number(mb[1]);
+        const ms = text.match(/Silver:\s*Min\.?\s*(\d+)/i);
+        if (ms) hints.minSilver = Number(ms[1]);
+        const mg = text.match(/Gold:\s*Min\.?\s*(\d+)/i);
+        if (mg) hints.minGold = Number(mg[1]);
+        const mr = text.match(/Rare:\s*Min\.?\s*(\d+)/i);
+        if (mr) hints.minRare = Number(mr[1]);
 
         // Also inspect EA's raw eligibilityRequirements if available
         try {
@@ -668,23 +695,54 @@
     function evaluate(challenge, squad) {
         try { callSafe(squad, 'calculateChemistry'); } catch (e) { /* ignore */ }
         try { callSafe(squad, 'updateChemistry'); } catch (e) { /* ignore */ }
+        try { callSafe(challenge, 'update'); } catch (e) { /* ignore */ }
 
         const reqs = challenge.eligibilityRequirements || [];
-        let met = Number(callSafe(challenge, 'getNumberOfRequirementsMet'));
-        if (!Number.isFinite(met)) {
-            met = 0;
-            for (const r of reqs) if (callSafe(challenge, 'isRequirementMet', r)) met++;
+        let met = 0;
+        let progress = 0;
+        for (const r of reqs) {
+            const isMet = callSafe(challenge, 'isRequirementMet', r) === true;
+            if (isMet) {
+                met++;
+                progress += 1;
+            } else {
+                const cnt = callSafe(challenge, 'getRequirementCounter', r);
+                const curVal = Number(typeof cnt === 'object' && cnt ? (cnt.count ?? cnt.current ?? 0) : cnt);
+                const targetVal = Number((typeof cnt === 'object' && cnt ? (cnt.target ?? cnt.required) : null) ?? r?.count ?? 0);
+                if (Number.isFinite(curVal) && targetVal > 0) {
+                    progress += Math.min(1, Math.max(0, curVal / targetVal));
+                }
+            }
         }
         let ok = callSafe(challenge, 'meetsRequirements');
         if (typeof ok !== 'boolean') ok = met >= reqs.length;
+        const canSub = callSafe(challenge, 'canSubmit');
+        if (typeof canSub === 'boolean' && !canSub) ok = false;
 
         return {
             met,
             total: reqs.length,
+            progress,
             ok,
             rating: Number(callSafe(squad, 'getRating')) || 0,
             chem: Number(callSafe(squad, 'getChemistry')) || 0,
         };
+    }
+
+    function tierQuotaProgress(assign, hints) {
+        let b = 0, s = 0, g = 0, rare = 0;
+        for (const p of assign) {
+            if (!p) continue;
+            const t = tierOf(p.rating);
+            if (t === 0) b++;
+            else if (t === 1) s++;
+            else g++;
+            if (p.rare >= 1) rare++;
+        }
+        return Math.min(b, hints.minBronze)
+            + Math.min(s, hints.minSilver)
+            + Math.min(g, hints.minGold)
+            + Math.min(rare, hints.minRare);
     }
 
     // ---------------------------------------------------------------------
@@ -748,10 +806,15 @@
         const squad = challenge.squad;
         let slots = getOpenSlots(squad);
         const keptIds = new Set();
+        const keptDefs = new Set();
         if (settings.keepSquad) {
             slots = slots.filter(s => {
                 const it = s.item || callSafe(s, 'getItem');
-                if (it && it.id) { keptIds.add(String(it.id)); return false; }
+                if (it && it.id) {
+                    keptIds.add(String(it.id));
+                    keptDefs.add(getPlayerAssetKey(it));
+                    return false;
+                }
                 return true;
             });
             if (!slots.length) throw new Error('All slots are already filled (Keep squad players is on).');
@@ -769,7 +832,7 @@
         const original = slots.map(s => (s.item || callSafe(s, 'getItem') || null));
 
         const pool = all.filter(p =>
-            !locked.has(p.id) && !keptIds.has(p.id) && !isRecentlySubmitted(p.id) &&
+            !locked.has(p.id) && !keptIds.has(p.id) && !keptDefs.has(p.assetKey) && !isRecentlySubmitted(p.id) &&
             !(settings.excludeActiveSquad && (activeIds.has(p.id) || callSafe(S?.SBC, 'isItemInSquad', Number(p.id)) === true)) &&
             (p.source !== 'unassigned' || settings.useUnassigned) &&
             (p.source !== 'transfer' || settings.useTransfer) &&
@@ -782,32 +845,55 @@
             passesQuality(p, hints.quality)
         ).sort((a, b) => playerCost(a, settings) - playerCost(b, settings));
 
-        if (pool.length < slots.length) {
-            throw new Error(`Only ${pool.length} eligible players for ${slots.length} slots. Loosen the filters.`);
+        const uniqueAssets = new Set(pool.map(p => p.assetKey)).size;
+        if (uniqueAssets < slots.length) {
+            throw new Error(`Only ${uniqueAssets} unique players eligible for ${slots.length} slots (duplicates of the same player cannot be used together). Loosen the filters.`);
         }
 
         const totalPitchSlots = Math.max(slots.length, (callSafe(squad, 'getSlots') || []).filter(s => slotIndex(s) <= 10).length || slots.length);
         const score = (e, assign) => {
             const cost = assign.reduce((sum, p) => sum + (p ? playerCost(p, settings) : 0), 0);
             const exactR = exactSquadRating(assign, totalPitchSlots);
-            return (e.ok ? 1e9 : 0) + e.met * 1e6
+            const tierPts = tierQuotaProgress(assign, hints);
+            return (e.ok ? 1e9 : 0) + e.met * 1e6 + (e.progress || 0) * 1e5 + tierPts * 1e5
                 - Math.max(0, hints.targetRating - exactR) * 5e4
                 - Math.max(0, hints.targetChem - e.chem) * 2e4
                 - cost;
         };
 
-        // 1) Greedy start: if there's a rating target, seed around targetRating first (cost pass trims excess later)
+        // 1) Greedy start: satisfy explicit Bronze/Silver/Gold/Rare quotas first, then seed around targetRating
+        // Track both item instance ID (`used`) and player identity (`usedDefs`) so duplicate storage copies are never placed together.
         const used = new Set();
+        const usedDefs = new Set(keptDefs);
         const seedPool = hints.targetRating > 0
             ? [...pool].sort((a, b) => Math.abs(a.rating - hints.targetRating) - Math.abs(b.rating - hints.targetRating) || playerCost(a, settings) - playerCost(b, settings))
             : pool;
-        const assign = slots.map(slot => {
-            // Only prefer position-matching during seeding when chemistry actually matters
-            let pick = hints.targetChem > 0
-                ? seedPool.find(p => !used.has(p.id) && fitsSlot(p, slot))
-                : null;
-            if (!pick) pick = seedPool.find(p => !used.has(p.id));
-            if (pick) used.add(pick.id);
+
+        const wantedTiers = [
+            ...Array(hints.minSilver).fill(1),
+            ...Array(hints.minBronze).fill(0),
+            ...Array(hints.minGold).fill(2),
+        ];
+
+        const canPickSeed = p => !used.has(p.id) && !usedDefs.has(p.assetKey);
+
+        const assign = slots.map((slot, idx) => {
+            const wantTier = idx < wantedTiers.length ? wantedTiers[idx] : null;
+            let pick = null;
+            if (wantTier !== null) {
+                pick = hints.targetChem > 0
+                    ? pool.find(p => canPickSeed(p) && tierOf(p.rating) === wantTier && fitsSlot(p, slot))
+                    : null;
+                if (!pick) pick = pool.find(p => canPickSeed(p) && tierOf(p.rating) === wantTier);
+            }
+            if (!pick && hints.targetChem > 0) {
+                pick = seedPool.find(p => canPickSeed(p) && fitsSlot(p, slot));
+            }
+            if (!pick) pick = seedPool.find(canPickSeed);
+            if (pick) {
+                used.add(pick.id);
+                usedDefs.add(pick.assetKey);
+            }
             return pick || null;
         });
 
@@ -817,13 +903,18 @@
 
         const tryMove = (i, cand) => {
             const old = assign[i];
+            if (usedDefs.has(cand.assetKey) && cand.assetKey !== old?.assetKey) return false;
             assign[i] = cand;
             placeSilently(squad, slots[i], cand.item);
             const e = evaluate(challenge, squad);
             const s = score(e, assign);
             if (s > curScore) {
-                used.delete(old && old.id);
+                if (old) {
+                    used.delete(old.id);
+                    usedDefs.delete(old.assetKey);
+                }
                 used.add(cand.id);
+                usedDefs.add(cand.assetKey);
                 cur = e;
                 curScore = s;
                 return true;
@@ -847,8 +938,18 @@
                 const curP = assign[i];
                 const inSquad = assign.filter(Boolean);
 
-                // Candidates: higher rated (if rating is still short), position-fitting, sharing league/nation/club, plus random sample
-                const free = pool.filter(p => !used.has(p.id));
+                // Candidates: needed quality tiers, higher rated, position-fitting, sharing league/nation/club, plus random sample
+                const free = pool.filter(p => !used.has(p.id) && (!usedDefs.has(p.assetKey) || (curP && p.assetKey === curP.assetKey)));
+                const bNow = assign.filter(p => p && tierOf(p.rating) === 0).length;
+                const sNow = assign.filter(p => p && tierOf(p.rating) === 1).length;
+                const gNow = assign.filter(p => p && tierOf(p.rating) === 2).length;
+                const rNow = assign.filter(p => p && p.rare >= 1).length;
+                const tierCands = [
+                    ...(bNow < hints.minBronze ? free.filter(p => tierOf(p.rating) === 0).slice(0, 8) : []),
+                    ...(sNow < hints.minSilver ? free.filter(p => tierOf(p.rating) === 1).slice(0, 8) : []),
+                    ...(gNow < hints.minGold ? free.filter(p => tierOf(p.rating) === 2).slice(0, 8) : []),
+                    ...(rNow < hints.minRare ? free.filter(p => p.rare >= 1).slice(0, 8) : []),
+                ];
                 const needHigher = hints.targetRating > 0 && cur.rating < hints.targetRating;
                 const higher = needHigher
                     ? free.filter(p => !curP || p.rating > curP.rating).slice(0, 20)
@@ -860,7 +961,7 @@
                 for (let k = 0; k < 12 && free.length; k++) random.push(free[Math.floor(Math.random() * free.length)]);
 
                 const seenC = new Set();
-                for (const cand of [...higher, ...posMatch, ...linked, ...random]) {
+                for (const cand of [...tierCands, ...higher, ...posMatch, ...linked, ...random]) {
                     if (!cand || seenC.has(cand.id) || used.has(cand.id)) continue;
                     seenC.add(cand.id);
                     evals++;
@@ -872,14 +973,19 @@
                 }
             }
             if (!improved && !cur.ok) {
-                // Kick: swap the cheapest slot with a random free player to escape plateaus
-                const free = pool.filter(p => !used.has(p.id));
-                if (!free.length) break;
+                // Kick: swap a random slot with a random eligible non-duplicate player to escape plateaus
                 const i = Math.floor(Math.random() * slots.length);
+                const curP = assign[i];
+                const free = pool.filter(p => !used.has(p.id) && (!usedDefs.has(p.assetKey) || (curP && p.assetKey === curP.assetKey)));
+                if (!free.length) break;
                 const cand = free[Math.floor(Math.random() * Math.min(free.length, 60))];
-                used.delete(assign[i] && assign[i].id);
+                if (curP) {
+                    used.delete(curP.id);
+                    usedDefs.delete(curP.assetKey);
+                }
                 assign[i] = cand;
                 used.add(cand.id);
+                usedDefs.add(cand.assetKey);
                 placeSilently(squad, slots[i], cand.item);
                 cur = evaluate(challenge, squad);
                 curScore = score(cur, assign);
@@ -899,14 +1005,20 @@
             for (const i of byHighest) {
                 if (Date.now() - started >= MAX_MS + 4000) break;
                 const curP = assign[i];
-                const cheaper = pool.filter(p => !used.has(p.id) && playerCost(p, settings) < playerCost(curP, settings)).slice(0, 25);
+                const cheaper = pool.filter(p =>
+                    !used.has(p.id) &&
+                    (!usedDefs.has(p.assetKey) || p.assetKey === curP.assetKey) &&
+                    playerCost(p, settings) < playerCost(curP, settings)
+                ).slice(0, 25);
                 for (const cand of cheaper) {
                     assign[i] = cand;
                     placeSilently(squad, slots[i], cand.item);
                     const e = evaluate(challenge, squad);
                     if (e.ok) {
                         used.delete(curP.id);
+                        usedDefs.delete(curP.assetKey);
                         used.add(cand.id);
+                        usedDefs.add(cand.assetKey);
                         cur = e;
                         reduced = true;
                         break;
@@ -1031,13 +1143,16 @@
         if (isSoftbanResponse(res)) {
             return { ...res, softban: true };
         }
-        if (!res || !res.success) {
-            // One retry after reloading the challenge (handles 409 conflicts)
+        if (!res || (!res.success && res.status !== 400)) {
+            // One retry after brief wait (handles 409 conflicts / transient timeouts; 400 is handled by full refresh in autoSolve)
             await sleep(1200);
             res = await fromObservable(S.SBC.saveChallenge(challenge));
             if (isSoftbanResponse(res)) {
                 return { ...res, softban: true };
             }
+        }
+        if (!res || !res.success) {
+            console.warn(TAG, 'saveChallenge failed', res);
         }
 
         for (const ctrl of [controller, controller?.leftController, controller?._overviewController]) {
@@ -1135,7 +1250,7 @@
             if (!(await ensureChallengeLoaded(found.challenge))) throw new Error('Could not load the challenge squad.');
 
             setStatus('Solving...');
-            const result = await solve(found.challenge, getSettings(), e => setStatus(`Solving... ${e.met}/${e.total} reqs, ${e.rating} OVR, ${e.chem} chem`));
+            let result = await solve(found.challenge, getSettings(), e => setStatus(`Solving... ${e.met}/${e.total} reqs, ${e.rating} OVR, ${e.chem} chem`));
 
             if (!result.ok) {
                 const b = result.best;
@@ -1143,7 +1258,24 @@
             }
 
             setStatus('Saving squad...');
-            const res = await commit(found.challenge, found.controller, result.slots);
+            let res = await commit(found.challenge, found.controller, result.slots);
+
+            // Auto-recover once on HTTP 400 (common on repeatable SBCs when itemRepo or challenge state is stale)
+            if (res && !res.success && !res.softban && Number(res.status) === 400) {
+                setStatus('EA returned 400 — refreshing club & repeatable SBC...');
+                await loadPlayers(true);
+                await getActiveSquadIds(true);
+                if (typeof S.SBC.loadChallenge === 'function') {
+                    const reloaded = await fromObservable(S.SBC.loadChallenge(found.challenge));
+                    try { if (reloaded && reloaded.success && reloaded.data) Object.assign(found.challenge, reloaded.data); } catch (e) { /* ignore */ }
+                }
+                result = await solve(found.challenge, getSettings(), e => setStatus(`Re-solving... ${e.met}/${e.total} reqs, ${e.rating} OVR, ${e.chem} chem`));
+                if (result.ok) {
+                    setStatus('Saving refreshed squad...');
+                    res = await commit(found.challenge, found.controller, result.slots);
+                }
+            }
+
             if (res && res.softban) {
                 const code = res.status ?? res.error?.code ?? 'rate-limit';
                 setStatus(`EA rate-limit detected (HTTP ${code}). Stop solving for a bit!`, true);
@@ -1156,7 +1288,7 @@
                 recordSolve();
                 setStatus(`Done: ${result.best.rating} OVR, ${result.best.chem} chem. Review and press Submit.`);
             } else {
-                setStatus(`Players placed but EA save failed (status ${res ? res.status : 'timeout'}). Leave and re-open the SBC.`, true);
+                setStatus(`Players placed but EA save failed (status ${res ? res.status : 'timeout'}). Click Refresh or leave & re-open the SBC.`, true);
             }
         } catch (e) {
             console.error(TAG, e);
