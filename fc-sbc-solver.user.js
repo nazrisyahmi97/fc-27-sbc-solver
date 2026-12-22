@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FC SBC Solver (Club-Only)
 // @namespace    fc-companion
-// @version      0.6.1
+// @version      0.6.2
 // @author       nazri.syahmi
 // @description  One-click, club-only SBC solver for the EA FC Web App. Uses EA's own SBC services (no raw HTTP).
 // @match        https://www.ea.com/ea-sports-fc/ultimate-team/web-app*
@@ -26,7 +26,7 @@
     'use strict';
 
     const W = (typeof unsafeWindow !== 'undefined' ? unsafeWindow : window);
-    const VERSION = '0.6.1';
+    const VERSION = '0.6.2';
     const TAG = `[FC SBC Solver v${VERSION}]`;
     const LS_SETTINGS = 'fcSbcSolver.settings';
     const LS_LOCKED = 'fcSbcSolver.locked';
@@ -405,33 +405,44 @@
             }
         }
 
-        // SBC storage
+        // SBC storage (paginate server search when forced/needed; only fall back to itemRepo.storage if search fails)
+        let storageLoadedFromApi = false;
         try {
             if (S.Item && typeof S.Item.searchStorageItems === 'function') {
-                const res = await fromObservable(S.Item.searchStorageItems(newPlayerCriteria(100, 0)));
-                const list = res && res.response && (res.response.items || res.response.itemData) || [];
-                for (const it of list) {
-                    const p = normalizeItem(it, true, 'storage');
-                    if (p) byId.set(p.id, p);
+                let stOffset = 0;
+                for (let page = 0; page < 10; page++) {
+                    const res = await fromObservable(S.Item.searchStorageItems(newPlayerCriteria(100, stOffset)));
+                    if (res && res.success !== false && res.response) storageLoadedFromApi = true;
+                    const list = res && res.response && (res.response.items || res.response.itemData) || [];
+                    if (!list.length) break;
+                    for (const it of list) {
+                        const p = normalizeItem(it, true, 'storage');
+                        if (p) byId.set(p.id, p);
+                    }
+                    if (list.length < 100) break;
+                    stOffset += list.length;
+                    await sleep(100);
                 }
             }
         } catch (e) { console.warn(TAG, 'storage search failed', e); }
-        try {
-            const repo = eaRepositories()?.Item || itemRepo;
-            const st = repo && typeof repo.getStorageItems === 'function' ? repo.getStorageItems() : null;
-            if (st && typeof st[Symbol.iterator] === 'function') {
-                for (const it of Array.from(st)) {
-                    const p = normalizeItem(it, true, 'storage');
-                    if (p) byId.set(p.id, p);
+        if (!force || !storageLoadedFromApi) {
+            try {
+                const repo = eaRepositories()?.Item || itemRepo;
+                const st = repo && typeof repo.getStorageItems === 'function' ? repo.getStorageItems() : null;
+                if (st && typeof st[Symbol.iterator] === 'function') {
+                    for (const it of Array.from(st)) {
+                        const p = normalizeItem(it, true, 'storage');
+                        if (p && !byId.has(p.id)) byId.set(p.id, p);
+                    }
                 }
-            }
-            if (itemRepo && itemRepo.storage) {
-                for (const it of collectPileItems(itemRepo.storage)) {
-                    const p = normalizeItem(it, true, 'storage');
-                    if (p) byId.set(p.id, p);
+                if (itemRepo && itemRepo.storage) {
+                    for (const it of collectPileItems(itemRepo.storage)) {
+                        const p = normalizeItem(it, true, 'storage');
+                        if (p && !byId.has(p.id)) byId.set(p.id, p);
+                    }
                 }
-            }
-        } catch (e) { /* ignore */ }
+            } catch (e) { /* ignore */ }
+        }
 
         // Unassigned + transfer list (only used when the matching option is on)
         const repo = eaRepositories()?.Item;
@@ -1143,8 +1154,9 @@
         if (isSoftbanResponse(res)) {
             return { ...res, softban: true };
         }
-        if (!res || (!res.success && res.status !== 400)) {
-            // One retry after brief wait (handles 409 conflicts / transient timeouts; 400 is handled by full refresh in autoSolve)
+        const statusNum = Number(res?.status);
+        if (!res || (!res.success && statusNum !== 400 && statusNum !== 404)) {
+            // One retry after brief wait (handles 409 conflicts / transient timeouts; 400/404 are handled by full refresh in autoSolve)
             await sleep(1200);
             res = await fromObservable(S.SBC.saveChallenge(challenge));
             if (isSoftbanResponse(res)) {
@@ -1260,9 +1272,10 @@
             setStatus('Saving squad...');
             let res = await commit(found.challenge, found.controller, result.slots);
 
-            // Auto-recover once on HTTP 400 (common on repeatable SBCs when itemRepo or challenge state is stale)
-            if (res && !res.success && !res.softban && Number(res.status) === 400) {
-                setStatus('EA returned 400 — refreshing club & repeatable SBC...');
+            // Auto-recover once on HTTP 400 / 404 (common on repeatable SBCs when itemRepo or challenge state is stale)
+            const errStatus = Number(res?.status);
+            if (res && !res.success && !res.softban && (errStatus === 400 || errStatus === 404)) {
+                setStatus(`EA returned ${errStatus} — refreshing club & repeatable SBC...`);
                 await loadPlayers(true);
                 await getActiveSquadIds(true);
                 if (typeof S.SBC.loadChallenge === 'function') {
