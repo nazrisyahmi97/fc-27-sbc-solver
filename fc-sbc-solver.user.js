@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FC SBC Solver (Club-Only)
 // @namespace    fc-companion
-// @version      0.6.5
+// @version      0.7.0
 // @author       nazri.syahmi
 // @description  One-click, club-only SBC solver for the EA FC Web App. Uses EA's own SBC services (no raw HTTP).
 // @match        https://www.ea.com/ea-sports-fc/ultimate-team/web-app*
@@ -26,7 +26,7 @@
     'use strict';
 
     const W = (typeof unsafeWindow !== 'undefined' ? unsafeWindow : window);
-    const VERSION = '0.6.5';
+    const VERSION = '0.7.0';
     const TAG = `[FC SBC Solver v${VERSION}]`;
     const LS_SETTINGS = 'fcSbcSolver.settings';
     const LS_LOCKED = 'fcSbcSolver.locked';
@@ -220,6 +220,17 @@
         return null;
     }
 
+    function findActiveOneClick() {
+        const tree = controllerTree();
+        for (let i = tree.length - 1; i >= 0; i--) {
+            const c = tree[i];
+            if (c && c.constructor?.name === 'UTOneClickSBCWorkAreaViewController' && c.viewModel) {
+                return { controller: c, viewModel: c.viewModel };
+            }
+        }
+        return null;
+    }
+
     async function ensureChallengeLoaded(challenge) {
         if (challenge.squad) return true;
         const S = eaServices();
@@ -258,28 +269,60 @@
 
     function installSubmitHook() {
         const S = eaServices();
-        if (!S || !S.SBC || typeof S.SBC.submitChallenge !== 'function' || S.SBC.__fcsSubmitHooked) return;
-        S.SBC.__fcsSubmitHooked = true;
-        const origSubmit = S.SBC.submitChallenge;
-        S.SBC.submitChallenge = function (challenge, ...rest) {
-            const ids = [];
-            try {
-                const slots = callSafe(challenge?.squad, 'getSlots') || [];
-                for (const sl of slots) {
-                    const it = sl?.item || callSafe(sl, 'getItem');
-                    if (it && it.id != null) ids.push(String(it.id));
+        if (!S || !S.SBC) return;
+        if (typeof S.SBC.submitChallenge === 'function' && !S.SBC.__fcsSubmitHooked) {
+            S.SBC.__fcsSubmitHooked = true;
+            const origSubmit = S.SBC.submitChallenge;
+            S.SBC.submitChallenge = function (challenge, ...rest) {
+                const ids = [];
+                try {
+                    const slots = callSafe(challenge?.squad, 'getSlots') || [];
+                    for (const sl of slots) {
+                        const it = sl?.item || callSafe(sl, 'getItem');
+                        if (it && it.id != null) ids.push(String(it.id));
+                    }
+                } catch (e) { /* ignore */ }
+                const obs = origSubmit.apply(this, [challenge, ...rest]);
+                if (obs && typeof obs.observe === 'function' && ids.length) {
+                    const ctx = {};
+                    obs.observe(ctx, function (o, res) {
+                        try { o.unobserve(ctx); } catch (e) { /* ignore */ }
+                        if (res && res.success) markSubmittedIds(ids);
+                    });
                 }
-            } catch (e) { /* ignore */ }
-            const obs = origSubmit.apply(this, [challenge, ...rest]);
-            if (obs && typeof obs.observe === 'function' && ids.length) {
-                const ctx = {};
-                obs.observe(ctx, function (o, res) {
-                    try { o.unobserve(ctx); } catch (e) { /* ignore */ }
-                    if (res && res.success) markSubmittedIds(ids);
-                });
-            }
-            return obs;
-        };
+                return obs;
+            };
+        }
+        if (typeof S.SBC.submitOneClickChallenge === 'function' && !S.SBC.__fcsOneClickHooked) {
+            S.SBC.__fcsOneClickHooked = true;
+            const origOneClick = S.SBC.submitOneClickChallenge;
+            S.SBC.submitOneClickChallenge = function (...args) {
+                const oc = findActiveOneClick();
+                const fallbackIds = oc?.viewModel?._selectedItemIds ? Array.from(oc.viewModel._selectedItemIds).map(String) : [];
+                const obs = origOneClick.apply(this, args);
+                if (obs && typeof obs.observe === 'function') {
+                    const ctx = {};
+                    obs.observe(ctx, function (o, res) {
+                        try { o.unobserve(ctx); } catch (e) { /* ignore */ }
+                        if (res && res.success) {
+                            const ids = Array.isArray(res.data?.itemIds) ? res.data.itemIds.map(String) : fallbackIds;
+                            if (ids.length) markSubmittedIds(ids);
+                            if (oc?.viewModel) {
+                                const vm = oc.viewModel;
+                                for (const id of ids) {
+                                    const numId = Number(id);
+                                    vm._itemEntityMap?.delete(id); vm._itemEntityMap?.delete(numId);
+                                    vm._itemScoreMap?.delete(id); vm._itemScoreMap?.delete(numId);
+                                    vm._itemTabMap?.delete(id); vm._itemTabMap?.delete(numId);
+                                }
+                            }
+                            recordSolve();
+                        }
+                    });
+                }
+                return obs;
+            };
+        }
     }
 
     function newPlayerCriteria(count, offset) {
@@ -1277,6 +1320,173 @@
     }
 
     // ---------------------------------------------------------------------
+    // One-Click / Points-Based SBC Solver (UTOneClickSBCWorkAreaViewModel)
+    // ---------------------------------------------------------------------
+    async function waitVmIdle(vm, maxMs = 4000) {
+        const start = Date.now();
+        while (Date.now() - start < maxMs) {
+            const inFlight = (vm.requests?.length || 0) + (vm.blockingRequests?.length || 0);
+            if (!inFlight) break;
+            await sleep(80);
+        }
+    }
+
+    async function fetchOneClickTabBatches(vm, tab, hasEnough) {
+        if (callSafe(vm, 'getActiveTab') !== tab) {
+            callSafe(vm, 'setActiveTab', tab);
+            await sleep(120);
+            await waitVmIdle(vm);
+        }
+        for (let page = 0; page < 25; page++) {
+            const st = callSafe(vm, '_currentState');
+            if (!st || st.retrievedAll || (hasEnough && hasEnough())) break;
+            if (typeof vm._fetchBatch !== 'function') break;
+            setStatus(`Loading ${tab} pool... (${vm._itemEntityMap?.size || 0} items)`);
+            await new Promise(resolve => {
+                let done = false;
+                const t = setTimeout(() => { if (!done) { done = true; resolve(); } }, 6000);
+                try {
+                    vm._fetchBatch(() => { if (!done) { done = true; clearTimeout(t); resolve(); } });
+                } catch (e) {
+                    if (!done) { done = true; clearTimeout(t); resolve(); }
+                }
+            });
+            await sleep(100);
+        }
+    }
+
+    async function solveOneClick(oneClick, settings) {
+        const { controller, viewModel: vm } = oneClick;
+        const ch = callSafe(vm, 'getChallenge') || vm._challenge;
+        if (!ch) throw new Error('One-Click SBC challenge not found.');
+        if (callSafe(ch, 'hasExpired') === true) throw new Error('This SBC challenge has expired.');
+
+        const scoreReq = Number(ch.scoreRequirement) || 0;
+        const submittedScore = Number(ch.submittedScore) || 0;
+        const remainingScore = Math.max(0, scoreReq - submittedScore);
+        if (scoreReq > 0 && remainingScore === 0) {
+            throw new Error('Points requirement is already fulfilled.');
+        }
+        if (!(await checkPaceWarning())) {
+            setStatus('Paused to avoid softban.');
+            return;
+        }
+
+        const view = callSafe(controller, 'getView');
+        if (!settings.keepSquad) {
+            callSafe(vm, 'clearSelection');
+            if (view && typeof view.setItemSelected === 'function') {
+                for (const it of (callSafe(vm, 'getCurrentPageItems') || [])) {
+                    callSafe(view, 'setItemSelected', it, false);
+                }
+            }
+            callSafe(controller, '_refreshSelectionControls');
+        }
+
+        const limit = Number(callSafe(vm, 'getSelectionLimit')) || 30;
+        const alreadySelected = Number(callSafe(vm, 'getSelectedCount')) || 0;
+        const needCount = Math.max(0, limit - alreadySelected);
+        if (needCount === 0) {
+            throw new Error(`Selection limit reached (${limit}/${limit}). Click Review Selection or uncheck "Keep squad players".`);
+        }
+
+        const S = eaServices();
+        const locked = getLocked();
+        const activeIds = settings.excludeActiveSquad ? await getActiveSquadIds(false) : new Set();
+
+        const getCandidates = () => {
+            const list = [];
+            const entities = vm._itemEntityMap ? Array.from(vm._itemEntityMap.values()) : [];
+            for (const it of entities) {
+                if (!it || it.id == null) continue;
+                const tab = vm._itemTabMap?.get(it.id) ?? vm._itemTabMap?.get(Number(it.id)) ?? 'club';
+                const p = normalizeItem(it, tab === 'storage', tab);
+                if (!p) continue;
+                if (locked.has(p.id) || isRecentlySubmitted(p.id)) continue;
+                if (callSafe(vm, 'isItemSelected', it) === true) continue;
+                if (callSafe(vm, 'isItemSelectable', it) === false) continue;
+                if (settings.excludeActiveSquad && (activeIds.has(p.id) || callSafe(S?.SBC, 'isItemInSquad', Number(p.id)) === true)) continue;
+                if (p.isLoan || p.isEvo || p.isConcept) continue;
+                if (settings.protectIconsHeroes && (p.isIcon || p.isHero)) continue;
+                if (settings.protectTotw && p.isTotw) continue;
+                if (p.rating < settings.minRating || p.rating > settings.maxRating) continue;
+                if (!settings.allowSpecials && p.isSpecial) continue;
+                if (settings.untradeableOnly && !p.untradeable) continue;
+                const pts = Number(vm._itemScoreMap?.get(it.id) ?? vm._itemScoreMap?.get(Number(it.id)) ?? it.sbsScore) || 0;
+                if (pts <= 0) continue;
+                p.sbsScore = pts;
+                list.push(p);
+            }
+            return list.sort((a, b) => playerCost(a, settings) - playerCost(b, settings));
+        };
+
+        const isAsc = callSafe(vm, 'getSortDirection') !== 'desc';
+        const hasEnoughCandidates = () => {
+            if (!isAsc) return false;
+            const cands = getCandidates();
+            if (cands.length >= needCount) {
+                if (scoreReq <= 0) return true;
+                // Check if top candidates can already cover remainingScore (or we hit limit)
+                const curSelScore = Number(callSafe(vm, 'getSelectedScore')) || 0;
+                let sum = curSelScore;
+                for (let i = 0; i < Math.min(cands.length, needCount); i++) sum += cands[i].sbsScore;
+                if (sum >= remainingScore || cands.length >= needCount * 2) return true;
+            }
+            return false;
+        };
+
+        const TAB_CLUB = W.OneClickSBCWorkAreaTab?.CLUB || 'club';
+        const TAB_STORAGE = W.OneClickSBCWorkAreaTab?.STORAGE || 'storage';
+        const origTab = callSafe(vm, 'getActiveTab') || TAB_CLUB;
+        const tabOrder = settings.storageFirst ? [TAB_STORAGE, TAB_CLUB] : [TAB_CLUB, TAB_STORAGE];
+
+        for (const tab of tabOrder) {
+            if (hasEnoughCandidates()) break;
+            await fetchOneClickTabBatches(vm, tab, hasEnoughCandidates);
+        }
+
+        if (callSafe(vm, 'getActiveTab') !== origTab) {
+            callSafe(vm, 'setActiveTab', origTab);
+            await sleep(100);
+            await waitVmIdle(vm);
+        }
+
+        const cands = getCandidates();
+        if (!cands.length) {
+            throw new Error('No eligible players found matching your filters (check Rating range or protections).');
+        }
+
+        let batchScore = Number(callSafe(vm, 'getSelectedScore')) || 0;
+        let added = 0;
+        for (const p of cands) {
+            if (callSafe(vm, 'getSelectedCount') >= limit) break;
+            if (scoreReq > 0 && batchScore >= remainingScore) break;
+            if (callSafe(vm, 'selectItem', p.item)) {
+                batchScore += p.sbsScore;
+                added++;
+            }
+        }
+
+        if (!added && !alreadySelected) {
+            throw new Error('Could not select any players for this One-Click SBC.');
+        }
+
+        callSafe(controller, '_refreshCurrentPage');
+        const curView = callSafe(controller, 'getView');
+        if (curView && typeof curView.setItemSelected === 'function') {
+            for (const it of (callSafe(vm, 'getCurrentPageItems') || [])) {
+                callSafe(curView, 'setItemSelected', it, !!callSafe(vm, 'isItemSelected', it));
+            }
+        }
+        callSafe(controller, '_refreshSelectionControls');
+
+        const selectedScore = Number(callSafe(vm, 'getSelectedScore')) || 0;
+        const selectedCount = Number(callSafe(vm, 'getSelectedCount')) || 0;
+        const totalAfter = submittedScore + selectedScore;
+        setStatus(`Selected ${selectedCount} players (+${selectedScore.toLocaleString()} pts → ${totalAfter.toLocaleString()}/${scoreReq.toLocaleString()}). Click Review Selection.`);
+    }
+
+    // ---------------------------------------------------------------------
     // Main action
     // ---------------------------------------------------------------------
     let busy = false;
@@ -1292,9 +1502,10 @@
             }
             const found = findActiveChallenge();
             if (!found) {
-                const isOneClick = controllerTree().some(c => /OneClickSBC/i.test((c.constructor && c.constructor.name) || ''));
-                if (isOneClick || /points\s+submitted|to\s+go\.|0\/[\d,]+/i.test(document.body.innerText || '')) {
-                    throw new Error('Points-based (One-Click) SBCs are not supported yet — click Diagnose and share fc-sbc-diagnose.json to add support.');
+                const oneClick = findActiveOneClick();
+                if (oneClick) {
+                    await solveOneClick(oneClick, getSettings());
+                    return;
                 }
                 throw new Error('Open an SBC challenge first.');
             }

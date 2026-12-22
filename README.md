@@ -1,6 +1,6 @@
 # ⚽ FC SBC Solver (Club-Only)
 
-[![Version](https://img.shields.io/badge/Version-0.6.5-38bdf8?style=for-the-badge)](https://raw.githubusercontent.com/nazrisyahmi97/fc-27-sbc-solver/main/fc-sbc-solver.user.js)
+[![Version](https://img.shields.io/badge/Version-0.7.0-38bdf8?style=for-the-badge)](https://raw.githubusercontent.com/nazrisyahmi97/fc-27-sbc-solver/main/fc-sbc-solver.user.js)
 [![Tampermonkey](https://img.shields.io/badge/Tampermonkey-Userscript-00485b?style=for-the-badge&logo=tampermonkey)](https://www.tampermonkey.net/)
 [![Price](https://img.shields.io/badge/Cost-Free-10b981?style=for-the-badge)](https://github.com/nazrisyahmi97/fc-27-sbc-solver)
 
@@ -13,7 +13,7 @@ It fills open SBC slots using players already in your club and SBC storage, judg
 
 > **Prerequisite:** Make sure you have **Tampermonkey** installed first (see [Installation Steps](#-how-to-install-with-tampermonkey) below).
 
-👉 **[Click here to Install / Update FC SBC Solver (v0.6.5)](https://raw.githubusercontent.com/nazrisyahmi97/fc-27-sbc-solver/main/fc-sbc-solver.user.js)**
+👉 **[Click here to Install / Update FC SBC Solver (v0.7.0)](https://raw.githubusercontent.com/nazrisyahmi97/fc-27-sbc-solver/main/fc-sbc-solver.user.js)**
 
 *(Because `@updateURL` and `@downloadURL` are configured, Tampermonkey will automatically check this repository for future updates.)*
 
@@ -40,10 +40,10 @@ Modern Chrome and Edge require permission for extensions to run userscripts:
 
 ### Step 4: Use it on the EA FC Web App
 1. Open the **[EA FC Ultimate Team Web App](https://www.ea.com/ea-sports-fc/ultimate-team/web-app)**.
-2. Navigate to **SBC** and open any challenge.
+2. Navigate to **SBC** and open any standard challenge **or Points-Based (One-Click) SBC**.
 3. The **FC SBC Solver** panel appears directly in the SBC sidebar above EA's buttons.
 4. Choose your filters and click **`Auto Solve (Free)`**.
-5. Review the placed squad, then click **Submit** yourself when ready.
+5. Review the placed squad (or click **Review Selection** on Points-Based SBCs), then click **Submit** yourself when ready.
 
 ---
 
