@@ -1,6 +1,6 @@
 # ⚽ FC SBC Solver (Club-Only)
 
-[![Version](https://img.shields.io/badge/Version-0.6.3-38bdf8?style=for-the-badge)](https://raw.githubusercontent.com/nazrisyahmi97/fc-27-sbc-solver/main/fc-sbc-solver.user.js)
+[![Version](https://img.shields.io/badge/Version-0.6.4-38bdf8?style=for-the-badge)](https://raw.githubusercontent.com/nazrisyahmi97/fc-27-sbc-solver/main/fc-sbc-solver.user.js)
 [![Tampermonkey](https://img.shields.io/badge/Tampermonkey-Userscript-00485b?style=for-the-badge&logo=tampermonkey)](https://www.tampermonkey.net/)
 [![Price](https://img.shields.io/badge/Cost-Free-10b981?style=for-the-badge)](https://github.com/nazrisyahmi97/fc-27-sbc-solver)
 
@@ -13,7 +13,7 @@ It fills open SBC slots using players already in your club and SBC storage, judg
 
 > **Prerequisite:** Make sure you have **Tampermonkey** installed first (see [Installation Steps](#-how-to-install-with-tampermonkey) below).
 
-👉 **[Click here to Install / Update FC SBC Solver (v0.6.3)](https://raw.githubusercontent.com/nazrisyahmi97/fc-27-sbc-solver/main/fc-sbc-solver.user.js)**
+👉 **[Click here to Install / Update FC SBC Solver (v0.6.4)](https://raw.githubusercontent.com/nazrisyahmi97/fc-27-sbc-solver/main/fc-sbc-solver.user.js)**
 
 *(Because `@updateURL` and `@downloadURL` are configured, Tampermonkey will automatically check this repository for future updates.)*
 

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FC SBC Solver (Club-Only)
 // @namespace    fc-companion
-// @version      0.6.3
+// @version      0.6.4
 // @author       nazri.syahmi
 // @description  One-click, club-only SBC solver for the EA FC Web App. Uses EA's own SBC services (no raw HTTP).
 // @match        https://www.ea.com/ea-sports-fc/ultimate-team/web-app*
@@ -26,7 +26,7 @@
     'use strict';
 
     const W = (typeof unsafeWindow !== 'undefined' ? unsafeWindow : window);
-    const VERSION = '0.6.3';
+    const VERSION = '0.6.4';
     const TAG = `[FC SBC Solver v${VERSION}]`;
     const LS_SETTINGS = 'fcSbcSolver.settings';
     const LS_LOCKED = 'fcSbcSolver.locked';
@@ -1218,10 +1218,32 @@
             }
             report.evaluate = ch.squad ? evaluate(ch, ch.squad) : null;
         } else {
-            report.controllerProps = controllerTree().slice(-6).map(c => ({
+            const tree = controllerTree();
+            report.controllerProps = tree.slice(-6).map(c => ({
                 name: (c.constructor && c.constructor.name) || '?',
                 props: describe(c),
             }));
+            const oneClickCtrls = tree.filter(c => /OneClickSBC/i.test((c.constructor && c.constructor.name) || ''));
+            if (oneClickCtrls.length) {
+                report.oneClickInspect = oneClickCtrls.map(c => {
+                    const vm = c.viewModel || c._viewModel || null;
+                    const vmProto = vm ? Object.getPrototypeOf(vm) : null;
+                    const ch = vm && (vm.challenge || vm._challenge || vm.sbcChallenge || vm._sbcChallenge);
+                    return {
+                        ctrlName: c.constructor?.name,
+                        ctrlMethods: Object.getOwnPropertyNames(Object.getPrototypeOf(c)),
+                        vmName: vm?.constructor?.name || null,
+                        vmProps: vm ? describe(vm) : null,
+                        vmMethods: vmProto ? Object.getOwnPropertyNames(vmProto) : null,
+                        vmChallenge: ch ? describe(ch) : null,
+                    };
+                });
+                report.oneClickSbcSrc = {
+                    initiate: typeof S?.SBC?.initiateOneClickChallenge === 'function' ? S.SBC.initiateOneClickChallenge.toString().slice(0, 800) : null,
+                    submit: typeof S?.SBC?.submitOneClickChallenge === 'function' ? S.SBC.submitOneClickChallenge.toString().slice(0, 800) : null,
+                    apply: typeof S?.SBC?._applyOneClickSubmission === 'function' ? S.SBC._applyOneClickSubmission.toString().slice(0, 800) : null,
+                };
+            }
         }
         report.hints = readRequirementHints();
         try {
@@ -1259,9 +1281,9 @@
             }
             const found = findActiveChallenge();
             if (!found) {
-                const txt = document.body.innerText || '';
-                if (/points\s+submitted|to\s+go\./i.test(txt)) {
-                    throw new Error('Points-based Exchange SBCs are not supported yet (click Diagnose and share fc-sbc-diagnose.json to add support).');
+                const isOneClick = controllerTree().some(c => /OneClickSBC/i.test((c.constructor && c.constructor.name) || ''));
+                if (isOneClick || /points\s+submitted|to\s+go\.|0\/[\d,]+/i.test(document.body.innerText || '')) {
+                    throw new Error('Points-based (One-Click) SBCs are not supported yet — click Diagnose and share fc-sbc-diagnose.json to add support.');
                 }
                 throw new Error('Open an SBC challenge first.');
             }
